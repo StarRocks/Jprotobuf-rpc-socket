@@ -5,15 +5,14 @@
 package com.baidu.jprotobuf.pbrpc.transport;
 
 import java.nio.channels.spi.SelectorProvider;
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
@@ -28,6 +27,7 @@ import io.netty.util.HashedWheelTimer;
 import io.netty.util.Timer;
 import io.netty.util.concurrent.DefaultEventExecutorChooserFactory;
 import io.netty.util.concurrent.DefaultThreadFactory;
+import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ThreadPerTaskExecutor;
 
 /**
@@ -48,7 +48,7 @@ public class RpcClient extends Bootstrap {
 
     /** The request map. */
     // 会话状态存储
-    private final Map<Long, RpcClientCallState> requestMap = new ConcurrentHashMap<Long, RpcClientCallState>();
+    private final ConcurrentMap<Long, RpcClientCallState> requestMap = new ConcurrentHashMap<Long, RpcClientCallState>();
 
     /** The correlation id. */
     private AtomicLong correlationId = new AtomicLong(1); // session标识
@@ -125,18 +125,19 @@ public class RpcClient extends Bootstrap {
         if (rpcClientOptions.getIoEventGroupType() == RpcClientOptions.POLL_EVENT_GROUP) {
             final SelectorProvider selectorProvider = SelectorProvider.provider();
             this.chooserFactory = new LiveEventExecutorChooserFactory(
-                    () -> new NioEventLoopGroup(1, executor, DefaultEventExecutorChooserFactory.INSTANCE,
-                            selectorProvider, DefaultSelectStrategyFactory.INSTANCE));
+                    () -> watchEventLoops(new NioEventLoopGroup(1, executor,
+                            DefaultEventExecutorChooserFactory.INSTANCE, selectorProvider,
+                            DefaultSelectStrategyFactory.INSTANCE)));
             this.workerGroup = new NioEventLoopGroup(rpcClientOptions.getWorkGroupThreadSize(), executor,
                     chooserFactory, selectorProvider, DefaultSelectStrategyFactory.INSTANCE);
         } else {
             this.chooserFactory = new LiveEventExecutorChooserFactory(
-                    () -> new EpollEventLoopGroup(1, executor, DefaultEventExecutorChooserFactory.INSTANCE,
-                            DefaultSelectStrategyFactory.INSTANCE));
+                    () -> watchEventLoops(new EpollEventLoopGroup(1, executor,
+                            DefaultEventExecutorChooserFactory.INSTANCE, DefaultSelectStrategyFactory.INSTANCE)));
             this.workerGroup = new EpollEventLoopGroup(rpcClientOptions.getWorkGroupThreadSize(), executor,
                     chooserFactory, DefaultSelectStrategyFactory.INSTANCE);
         }
-        this.group(workerGroup);
+        this.group(watchEventLoops(workerGroup));
         this.channel(clientChannelClass);
         this.handler(new RpcClientPipelineinitializer(this));
         this.rpcClientOptions = rpcClientOptions;
@@ -151,6 +152,24 @@ public class RpcClient extends Bootstrap {
 
         // add count
         INSTANCE_COUNT.incrementAndGet();
+    }
+
+    // A loop that dies after a successful write may never deliver channelInactive. Watch each loop once,
+    // including those in replacement groups.
+    private EventLoopGroup watchEventLoops(EventLoopGroup group) {
+        // A late notification must not start the fresh timer installed by shutdown() for the next client.
+        Timer requestTimer = timer;
+        for (EventExecutor loop : group) {
+            loop.terminationFuture().addListener(done -> {
+                if (!done.isSuccess() && !requestMap.isEmpty()) {
+                    // Netty notifies termination on its global executor. Run application callbacks on the
+                    // RPC timer, which already handles missing responses, so they cannot stall that executor.
+                    requestTimer.newTimeout(task -> failPendingRequests(channel -> channel.eventLoop() == loop,
+                            "RPC client event loop terminated: " + done.cause()), 0, TimeUnit.MILLISECONDS);
+                }
+            });
+        }
+        return group;
     }
 
     /**
@@ -178,10 +197,9 @@ public class RpcClient extends Bootstrap {
      * @date 2013/03/07 10:34:30
      */
     public void registerPendingRequest(long seqId, RpcClientCallState state) {
-        if (requestMap.containsKey(seqId)) {
+        if (requestMap.putIfAbsent(seqId, state) != null) {
             throw new IllegalArgumentException("State already registered");
         }
-        requestMap.put(seqId, state);
     }
 
     /**
@@ -191,16 +209,17 @@ public class RpcClient extends Bootstrap {
      * @param e the e
      */
     public void invalidBrokenChannel(Channel channel, Throwable e) {
-        Collection<RpcClientCallState> values = new ArrayList<RpcClientCallState>(requestMap.values());
-        for (RpcClientCallState rpcClientCallState : values) {
+        failPendingRequests(channel::equals, e.getMessage());
+    }
 
-            boolean currentChannel = rpcClientCallState.isCurrentChannel(channel);
-            if (currentChannel) {
-                rpcClientCallState.handleFailure(e.getMessage());
-                Long id = rpcClientCallState.getDataPackage().getRpcMeta().getCorrelationId();
-                requestMap.remove(id);
+    private void failPendingRequests(Predicate<Channel> affected, String message) {
+        requestMap.forEach((id, state) -> {
+            Channel channel = state.getChannel();
+            // A response, timeout, failed write or another close may already have claimed this request.
+            if (channel != null && affected.test(channel) && requestMap.remove(id, state)) {
+                state.handleFailure(message);
             }
-        }
+        });
     }
 
     /**

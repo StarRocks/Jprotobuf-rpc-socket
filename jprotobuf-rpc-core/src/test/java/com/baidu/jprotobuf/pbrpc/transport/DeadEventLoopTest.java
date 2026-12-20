@@ -15,14 +15,19 @@
 package com.baidu.jprotobuf.pbrpc.transport;
 
 import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.Pipe;
 import java.nio.channels.SelectableChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.spi.SelectorProvider;
 import java.util.HashSet;
+import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
@@ -35,12 +40,17 @@ import com.baidu.bjf.remoting.protobuf.annotation.ProtobufClass;
 import com.baidu.jprotobuf.pbrpc.ProtobufRPC;
 import com.baidu.jprotobuf.pbrpc.ProtobufRPCService;
 import com.baidu.jprotobuf.pbrpc.client.ProtobufRpcProxy;
+import com.baidu.jprotobuf.pbrpc.data.RpcDataPackage;
+import com.google.protobuf.RpcCallback;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.DefaultSelectStrategyFactory;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoop;
@@ -116,6 +126,10 @@ public class DeadEventLoopTest {
     }
 
     private static EchoService stub(RpcClient client) {
+        return stub(client, port);
+    }
+
+    private static EchoService stub(RpcClient client, int port) {
         ProtobufRpcProxy<EchoService> proxy = new ProtobufRpcProxy<EchoService>(client, EchoService.class);
         proxy.setHost("127.0.0.1");
         proxy.setPort(port);
@@ -153,6 +167,143 @@ public class DeadEventLoopTest {
 
     private static long millisSince(long startNanos) {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+    }
+
+    @Test
+    public void testConnectDoesNotStrandTheOnlyPoolSlot() throws Exception {
+        checkPendingConnect(30000, true);
+    }
+
+    @Test
+    public void testDeadLoopEndsConnectEvenWithTimeoutDisabled() throws Exception {
+        checkPendingConnect(0, true);
+    }
+
+    @Test
+    public void testBorrowerEnforcesConnectTimeoutWithoutNettyTimer() throws Exception {
+        checkPendingConnect(500, false);
+    }
+
+    private static void checkPendingConnect(int timeout, boolean killLoop) throws Exception {
+        RpcClientOptions options = new RpcClientOptions();
+        options.setShareChannelPool(false);
+        options.setWorkGroupThreadSize(1);
+        options.setMaxTotoal(1);
+        options.setMaxWait(FAST_MS);
+        options.setConnectTimeout(timeout);
+        RpcClient client = new RpcClient(options);
+        CompletableFuture<ChannelPromise> connecting = new CompletableFuture<>();
+        try {
+            // Hold the connect promise open, just as when the loop dies with OP_CONNECT pending. Neither the
+            // socket nor Netty's connect timeout can then complete it. No unroutable host or OS timeout needed.
+            ChannelHandler pipeline = client.config().handler();
+            client.handler(new ChannelOutboundHandlerAdapter() {
+                @Override
+                public void connect(ChannelHandlerContext ctx, SocketAddress remote, SocketAddress local,
+                        ChannelPromise promise) {
+                    connecting.complete(promise);
+                }
+            });
+            EchoService service = stub(client);
+            CompletableFuture<Echo> call = CompletableFuture.supplyAsync(() -> service.echo(echo("connecting")));
+            ChannelPromise promise = connecting.get(FAST_MS, TimeUnit.MILLISECONDS);
+            Channel channel = promise.channel();
+            if (killLoop) {
+                kill(channel.eventLoop());
+            }
+            try {
+                call.get(FAST_MS, TimeUnit.MILLISECONDS);
+                Assert.fail("borrowed an unconnected channel");
+            } catch (ExecutionException e) {
+                String chain = causeChain(e);
+                Assert.assertTrue(chain, e.getCause().getCause() instanceof NoSuchElementException);
+                Assert.assertTrue(chain, chain.contains(killLoop
+                        ? "event loop terminated" : "timed out after " + timeout + " ms"));
+            } finally {
+                // Unblock the borrower if a regression makes it wait forever.
+                if (!call.isDone()) {
+                    promise.tryFailure(new IllegalStateException("test finished"));
+                }
+            }
+            if (!killLoop) {
+                Assert.assertTrue(channel.closeFuture().await(FAST_MS, TimeUnit.MILLISECONDS));
+            }
+            Assert.assertFalse(channel.isOpen());
+
+            client.handler(pipeline);
+            Assert.assertEquals("again", service.echo(echo("again")).text);
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    @Test
+    public void testInFlightCallFailsWhenOriginalOrReplacementLoopDies() throws Exception {
+        RpcClient client = newClient(1, true);
+        try (ServerSocket silent = new ServerSocket(0)) {
+            silent.setSoTimeout((int) FAST_MS);
+            EchoService service = stub(client, silent.getLocalPort());
+            for (int i = 0; i < 2; i++) {
+                CompletableFuture<Echo> call = CompletableFuture.supplyAsync(() -> service.echo(echo("sent")));
+                try (Socket peer = silent.accept()) {
+                    peer.setSoTimeout((int) FAST_MS);
+                    // The write succeeded. Only the response is outstanding when the loop dies.
+                    Assert.assertTrue(peer.getInputStream().read() >= 0);
+                    kill(client.config().group().next());
+                    try {
+                        call.get(FAST_MS, TimeUnit.MILLISECONDS);
+                        Assert.fail("received a response from a silent peer");
+                    } catch (ExecutionException e) {
+                        String chain = causeChain(e);
+                        Assert.assertTrue(chain, chain.contains("event loop terminated"));
+                    }
+                }
+            }
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    private static RpcClientCallState register(RpcClient client, Channel channel, long id,
+            RpcCallback<RpcDataPackage> callback) {
+        RpcClientCallState state = new RpcClientCallState(callback, new RpcDataPackage().correlationId(id),
+                client.getTimer().newTimeout(timeout -> { }, ONCE_TALK_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+        state.setChannel(channel);
+        client.registerPendingRequest(id, state);
+        return state;
+    }
+
+    @Test
+    public void testOnlyAffectedRequestsAreClaimedBeforeCallback() throws Exception {
+        RpcClient client = newClient(2, true);
+        try {
+            RpcChannel rpcChannel = new RpcChannel(client, "127.0.0.1", port);
+            Connection first = rpcChannel.getConnection();
+            Connection second = rpcChannel.getConnection();
+            rpcChannel.releaseConnection(first);
+            rpcChannel.releaseConnection(second);
+            Channel dead = first.getFuture().channel();
+            Channel live = second.getFuture().channel();
+            Assert.assertNotSame(dead.eventLoop(), live.eventLoop());
+
+            CountDownLatch failed = new CountDownLatch(1);
+            register(client, dead, client.getNextCorrelationId(), response -> failed.countDown());
+            long id = client.getNextCorrelationId();
+            CountDownLatch called = new CountDownLatch(1);
+            RpcClientCallState state = register(client, live, id, response -> {
+                // Model a racing timeout or response while the failure callback is still running.
+                Assert.assertNull(client.removePendingRequest(id));
+                called.countDown();
+            });
+            kill(dead.eventLoop());
+            Assert.assertTrue(failed.await(FAST_MS, TimeUnit.MILLISECONDS));
+            Assert.assertFalse(state.getTimeout().isCancelled());
+            client.invalidBrokenChannel(live, new IllegalStateException("broken"));
+            Assert.assertEquals(0, called.getCount());
+            Assert.assertTrue(state.getTimeout().isCancelled());
+        } finally {
+            client.shutdown();
+        }
     }
 
     @Test

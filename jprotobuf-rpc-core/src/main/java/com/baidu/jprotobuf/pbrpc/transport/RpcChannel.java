@@ -16,6 +16,7 @@
 
 package com.baidu.jprotobuf.pbrpc.transport;
 
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
@@ -130,6 +131,9 @@ public class RpcChannel {
         RpcClientCallState state = new RpcClientCallState(callback, rpcDataPackage, timeout);
 
         Long correlationId = state.getDataPackage().getRpcMeta().getCorrelationId();
+        // Publish the channel with the request so loop termination can find it even during the write.
+        final Channel channel = connection.getFuture().channel();
+        state.setChannel(channel);
         rpcClient.registerPendingRequest(correlationId, state);
         if (!connection.getFuture().isSuccess()) {
             try {
@@ -142,8 +146,11 @@ public class RpcChannel {
                 }
             }
         } else {
-            final Channel channel = connection.getFuture().channel();
-            state.setChannel(channel);
+            // If termination already scanned the pending requests, the new entry is ours to fail.
+            if (channel.eventLoop().isShuttingDown()) {
+                failUnsentRequest(correlationId, channel, new RejectedExecutionException("event loop terminated"));
+                return;
+            }
 
             LOG.debug("Do send request with service name '" + rpcDataPackage.serviceName() + "' method name '"
                     + rpcDataPackage.methodName() + "' bound channel =>" + channel);
