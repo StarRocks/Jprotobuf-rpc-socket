@@ -12,9 +12,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Predicate;
-
-import com.baidu.jprotobuf.pbrpc.transport.handler.ErrorCodes;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
@@ -29,7 +26,6 @@ import io.netty.util.HashedWheelTimer;
 import io.netty.util.Timer;
 import io.netty.util.concurrent.DefaultEventExecutorChooserFactory;
 import io.netty.util.concurrent.DefaultThreadFactory;
-import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ThreadPerTaskExecutor;
 
 /**
@@ -127,19 +123,18 @@ public class RpcClient extends Bootstrap {
         if (rpcClientOptions.getIoEventGroupType() == RpcClientOptions.POLL_EVENT_GROUP) {
             final SelectorProvider selectorProvider = SelectorProvider.provider();
             this.chooserFactory = new LiveEventExecutorChooserFactory(
-                    () -> watchEventLoops(new NioEventLoopGroup(1, executor,
-                            DefaultEventExecutorChooserFactory.INSTANCE, selectorProvider,
-                            DefaultSelectStrategyFactory.INSTANCE)));
+                    () -> new NioEventLoopGroup(1, executor, DefaultEventExecutorChooserFactory.INSTANCE,
+                            selectorProvider, DefaultSelectStrategyFactory.INSTANCE));
             this.workerGroup = new NioEventLoopGroup(rpcClientOptions.getWorkGroupThreadSize(), executor,
                     chooserFactory, selectorProvider, DefaultSelectStrategyFactory.INSTANCE);
         } else {
             this.chooserFactory = new LiveEventExecutorChooserFactory(
-                    () -> watchEventLoops(new EpollEventLoopGroup(1, executor,
-                            DefaultEventExecutorChooserFactory.INSTANCE, DefaultSelectStrategyFactory.INSTANCE)));
+                    () -> new EpollEventLoopGroup(1, executor, DefaultEventExecutorChooserFactory.INSTANCE,
+                            DefaultSelectStrategyFactory.INSTANCE));
             this.workerGroup = new EpollEventLoopGroup(rpcClientOptions.getWorkGroupThreadSize(), executor,
                     chooserFactory, DefaultSelectStrategyFactory.INSTANCE);
         }
-        this.group(watchEventLoops(workerGroup));
+        this.group(workerGroup);
         this.channel(clientChannelClass);
         this.handler(new RpcClientPipelineinitializer(this));
         this.rpcClientOptions = rpcClientOptions;
@@ -154,27 +149,6 @@ public class RpcClient extends Bootstrap {
 
         // add count
         INSTANCE_COUNT.incrementAndGet();
-    }
-
-    // A loop that dies after a successful write may never deliver channelInactive. Watch each loop once,
-    // including those in replacement groups.
-    private EventLoopGroup watchEventLoops(EventLoopGroup group) {
-        // A late notification must not start the fresh timer installed by shutdown() for the next client.
-        Timer requestTimer = timer;
-        for (EventExecutor loop : group) {
-            loop.terminationFuture().addListener(done -> {
-                if (!done.isSuccess() && !requestMap.isEmpty()) {
-                    // The server may have executed the call. Keep the read-timeout code that prevents
-                    // TimeoutIgnoredSocketFailOverInterceptor from replaying it on another server.
-                    // Netty notifies termination on its global executor. Run application callbacks on the
-                    // RPC timer, which already handles missing responses, so they cannot stall that executor.
-                    requestTimer.newTimeout(task -> failPendingRequests(channel -> channel.eventLoop() == loop,
-                            ErrorCodes.ST_READ_TIMEOUT, "RPC client event loop terminated: " + done.cause()),
-                            0, TimeUnit.MILLISECONDS);
-                }
-            });
-        }
-        return group;
     }
 
     /**
@@ -214,15 +188,10 @@ public class RpcClient extends Bootstrap {
      * @param e the e
      */
     public void invalidBrokenChannel(Channel channel, Throwable e) {
-        failPendingRequests(channel::equals, ErrorCodes.ST_ERROR, e.getMessage());
-    }
-
-    private void failPendingRequests(Predicate<Channel> affected, int errorCode, String message) {
         requestMap.forEach((id, state) -> {
-            Channel channel = state.getChannel();
             // A response, timeout, failed write or another close may already have claimed this request.
-            if (channel != null && affected.test(channel) && requestMap.remove(id, state)) {
-                state.handleFailure(errorCode, message);
+            if (state.isCurrentChannel(channel) && requestMap.remove(id, state)) {
+                state.handleFailure(e.getMessage());
             }
         });
     }

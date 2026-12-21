@@ -131,7 +131,7 @@ public class RpcChannel {
         RpcClientCallState state = new RpcClientCallState(callback, rpcDataPackage, timeout);
 
         Long correlationId = state.getDataPackage().getRpcMeta().getCorrelationId();
-        // Publish the channel with the request so loop termination can find it even during the write.
+        // A concurrent disconnect must see which channel owns this request.
         final Channel channel = connection.getFuture().channel();
         state.setChannel(channel);
         rpcClient.registerPendingRequest(correlationId, state);
@@ -146,7 +146,7 @@ public class RpcChannel {
                 }
             }
         } else {
-            // If termination already scanned the pending requests, the new entry is ours to fail.
+            // The loop may have stopped since we borrowed the connection.
             if (channel.eventLoop().isShuttingDown()) {
                 failUnsentRequest(correlationId, channel, new RejectedExecutionException("event loop terminated"));
                 return;

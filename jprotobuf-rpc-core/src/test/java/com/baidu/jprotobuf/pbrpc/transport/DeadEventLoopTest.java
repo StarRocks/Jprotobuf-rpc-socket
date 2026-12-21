@@ -240,27 +240,25 @@ public class DeadEventLoopTest {
     }
 
     @Test
-    public void testInFlightCallFailsWhenOriginalOrReplacementLoopDies() throws Exception {
+    public void testSentCallKeepsItsReadTimeoutWhenLoopDies() throws Exception {
         RpcClient client = newClient(1, true);
         try (ServerSocket silent = new ServerSocket(0)) {
             silent.setSoTimeout((int) FAST_MS);
             EchoService service = stub(client, silent.getLocalPort());
-            for (int i = 0; i < 2; i++) {
-                CompletableFuture<Echo> call = CompletableFuture.supplyAsync(() -> service.echo(echo("sent")));
-                try (Socket peer = silent.accept()) {
-                    peer.setSoTimeout((int) FAST_MS);
-                    // The write succeeded. Only the response is outstanding when the loop dies.
-                    Assert.assertTrue(peer.getInputStream().read() >= 0);
-                    kill(client.config().group().next());
-                    try {
-                        call.get(FAST_MS, TimeUnit.MILLISECONDS);
-                        Assert.fail("received a response from a silent peer");
-                    } catch (ExecutionException e) {
-                        // The HA proxy uses this code to avoid replaying a possibly executed request.
-                        ErrorDataException error = rpcError(e);
-                        Assert.assertEquals(ErrorCodes.ST_READ_TIMEOUT, error.getErrorCode());
-                        Assert.assertTrue(error.getMessage(), error.getMessage().contains("event loop terminated"));
-                    }
+            CompletableFuture<Echo> call = CompletableFuture.supplyAsync(() -> service.echo(echo("sent")));
+            try (Socket peer = silent.accept()) {
+                peer.setSoTimeout((int) FAST_MS);
+                // The peer has received the request. Only the response is outstanding when the loop dies.
+                Assert.assertTrue(peer.getInputStream().read() >= 0);
+                kill(client.config().group().next());
+                try {
+                    call.get(ONCE_TALK_TIMEOUT_MS + FAST_MS, TimeUnit.MILLISECONDS);
+                    Assert.fail("received a response from a silent peer");
+                } catch (ExecutionException e) {
+                    // The ordinary RPC timer preserves the HA policy for a possibly executed request.
+                    ErrorDataException error = rpcError(e);
+                    Assert.assertEquals(ErrorCodes.ST_READ_TIMEOUT, error.getErrorCode());
+                    Assert.assertTrue(error.getMessage(), error.getMessage().contains("timeout with bound channel"));
                 }
             }
         } finally {
@@ -278,34 +276,33 @@ public class DeadEventLoopTest {
     }
 
     @Test
-    public void testOnlyAffectedRequestsAreClaimedBeforeCallback() throws Exception {
-        RpcClient client = newClient(2, true);
+    public void testDisconnectClaimsOnlyItsChannelRequestsBeforeCallback() throws Exception {
+        RpcClient client = newClient(1, true);
         try {
             RpcChannel rpcChannel = new RpcChannel(client, "127.0.0.1", port);
             Connection first = rpcChannel.getConnection();
             Connection second = rpcChannel.getConnection();
             rpcChannel.releaseConnection(first);
             rpcChannel.releaseConnection(second);
-            Channel dead = first.getFuture().channel();
-            Channel live = second.getFuture().channel();
-            Assert.assertNotSame(dead.eventLoop(), live.eventLoop());
+            Channel broken = first.getFuture().channel();
+            Channel other = second.getFuture().channel();
+            Assert.assertSame(broken.eventLoop(), other.eventLoop());
 
-            CountDownLatch failed = new CountDownLatch(1);
-            register(client, dead, client.getNextCorrelationId(), response -> failed.countDown());
+            long otherId = client.getNextCorrelationId();
+            RpcClientCallState pending = register(client, other, otherId, response -> Assert.fail("wrong channel"));
             long id = client.getNextCorrelationId();
             CountDownLatch called = new CountDownLatch(1);
-            RpcClientCallState state = register(client, live, id, response -> {
+            RpcClientCallState state = register(client, broken, id, response -> {
                 // Model a racing timeout or response while the failure callback is still running.
                 Assert.assertNull(client.removePendingRequest(id));
                 Assert.assertEquals(ErrorCodes.ST_ERROR, response.getRpcMeta().getResponse().getErrorCode().intValue());
                 called.countDown();
             });
-            kill(dead.eventLoop());
-            Assert.assertTrue(failed.await(FAST_MS, TimeUnit.MILLISECONDS));
-            Assert.assertFalse(state.getTimeout().isCancelled());
-            client.invalidBrokenChannel(live, new IllegalStateException("broken"));
+            client.invalidBrokenChannel(broken, new IllegalStateException("broken"));
             Assert.assertEquals(0, called.getCount());
             Assert.assertTrue(state.getTimeout().isCancelled());
+            Assert.assertSame(pending, client.removePendingRequest(otherId));
+            Assert.assertFalse(pending.getTimeout().isCancelled());
         } finally {
             client.shutdown();
         }
@@ -358,7 +355,7 @@ public class DeadEventLoopTest {
 
     @Test
     public void testWriteOnDeadEventLoopFailsFast() throws Exception {
-        // Keep the pool from screening the dead connection out, so that the call really writes to it.
+        // Bypass pool validation so the pre-write check sees the dead connection.
         RpcClient client = newClient(1, false);
         try {
             EchoService service = stub(client);
@@ -376,6 +373,7 @@ public class DeadEventLoopTest {
                     long elapsed = millisSince(start);
                     Assert.assertTrue("call " + i + " took " + elapsed + " ms: " + chain, elapsed < FAST_MS);
                     Assert.assertTrue(chain, chain.contains("failed to send request"));
+                    Assert.assertTrue(chain, chain.contains("event loop terminated"));
                     Assert.assertEquals(ErrorCodes.ST_ERROR, rpcError(e).getErrorCode());
                 }
             }
