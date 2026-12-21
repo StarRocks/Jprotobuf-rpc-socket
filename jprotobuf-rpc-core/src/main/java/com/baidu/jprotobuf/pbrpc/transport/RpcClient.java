@@ -14,6 +14,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 
+import com.baidu.jprotobuf.pbrpc.transport.handler.ErrorCodes;
+
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelOption;
@@ -162,10 +164,13 @@ public class RpcClient extends Bootstrap {
         for (EventExecutor loop : group) {
             loop.terminationFuture().addListener(done -> {
                 if (!done.isSuccess() && !requestMap.isEmpty()) {
+                    // The server may have executed the call. Keep the read-timeout code that prevents
+                    // TimeoutIgnoredSocketFailOverInterceptor from replaying it on another server.
                     // Netty notifies termination on its global executor. Run application callbacks on the
                     // RPC timer, which already handles missing responses, so they cannot stall that executor.
                     requestTimer.newTimeout(task -> failPendingRequests(channel -> channel.eventLoop() == loop,
-                            "RPC client event loop terminated: " + done.cause()), 0, TimeUnit.MILLISECONDS);
+                            ErrorCodes.ST_READ_TIMEOUT, "RPC client event loop terminated: " + done.cause()),
+                            0, TimeUnit.MILLISECONDS);
                 }
             });
         }
@@ -209,15 +214,15 @@ public class RpcClient extends Bootstrap {
      * @param e the e
      */
     public void invalidBrokenChannel(Channel channel, Throwable e) {
-        failPendingRequests(channel::equals, e.getMessage());
+        failPendingRequests(channel::equals, ErrorCodes.ST_ERROR, e.getMessage());
     }
 
-    private void failPendingRequests(Predicate<Channel> affected, String message) {
+    private void failPendingRequests(Predicate<Channel> affected, int errorCode, String message) {
         requestMap.forEach((id, state) -> {
             Channel channel = state.getChannel();
             // A response, timeout, failed write or another close may already have claimed this request.
             if (channel != null && affected.test(channel) && requestMap.remove(id, state)) {
-                state.handleFailure(message);
+                state.handleFailure(errorCode, message);
             }
         });
     }

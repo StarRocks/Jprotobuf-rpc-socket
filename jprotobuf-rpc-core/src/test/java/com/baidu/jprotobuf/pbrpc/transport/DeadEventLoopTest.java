@@ -37,10 +37,12 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import com.baidu.bjf.remoting.protobuf.annotation.ProtobufClass;
+import com.baidu.jprotobuf.pbrpc.ErrorDataException;
 import com.baidu.jprotobuf.pbrpc.ProtobufRPC;
 import com.baidu.jprotobuf.pbrpc.ProtobufRPCService;
 import com.baidu.jprotobuf.pbrpc.client.ProtobufRpcProxy;
 import com.baidu.jprotobuf.pbrpc.data.RpcDataPackage;
+import com.baidu.jprotobuf.pbrpc.transport.handler.ErrorCodes;
 import com.google.protobuf.RpcCallback;
 
 import io.netty.bootstrap.Bootstrap;
@@ -254,8 +256,10 @@ public class DeadEventLoopTest {
                         call.get(FAST_MS, TimeUnit.MILLISECONDS);
                         Assert.fail("received a response from a silent peer");
                     } catch (ExecutionException e) {
-                        String chain = causeChain(e);
-                        Assert.assertTrue(chain, chain.contains("event loop terminated"));
+                        // The HA proxy uses this code to avoid replaying a possibly executed request.
+                        ErrorDataException error = rpcError(e);
+                        Assert.assertEquals(ErrorCodes.ST_READ_TIMEOUT, error.getErrorCode());
+                        Assert.assertTrue(error.getMessage(), error.getMessage().contains("event loop terminated"));
                     }
                 }
             }
@@ -293,6 +297,7 @@ public class DeadEventLoopTest {
             RpcClientCallState state = register(client, live, id, response -> {
                 // Model a racing timeout or response while the failure callback is still running.
                 Assert.assertNull(client.removePendingRequest(id));
+                Assert.assertEquals(ErrorCodes.ST_ERROR, response.getRpcMeta().getResponse().getErrorCode().intValue());
                 called.countDown();
             });
             kill(dead.eventLoop());
@@ -371,6 +376,7 @@ public class DeadEventLoopTest {
                     long elapsed = millisSince(start);
                     Assert.assertTrue("call " + i + " took " + elapsed + " ms: " + chain, elapsed < FAST_MS);
                     Assert.assertTrue(chain, chain.contains("failed to send request"));
+                    Assert.assertEquals(ErrorCodes.ST_ERROR, rpcError(e).getErrorCode());
                 }
             }
         } finally {
@@ -516,6 +522,15 @@ public class DeadEventLoopTest {
 
     private static void shutdown(EventLoopGroup group) {
         group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+
+    private static ErrorDataException rpcError(Throwable t) {
+        for (Throwable cause = t; cause != null; cause = cause.getCause()) {
+            if (cause instanceof ErrorDataException) {
+                return (ErrorDataException) cause;
+            }
+        }
+        throw new AssertionError("Expected an RPC error", t);
     }
 
     private static String causeChain(Throwable t) {
