@@ -5,10 +5,8 @@
 package com.baidu.jprotobuf.pbrpc.transport;
 
 import java.nio.channels.spi.SelectorProvider;
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -48,7 +46,7 @@ public class RpcClient extends Bootstrap {
 
     /** The request map. */
     // 会话状态存储
-    private final Map<Long, RpcClientCallState> requestMap = new ConcurrentHashMap<Long, RpcClientCallState>();
+    private final ConcurrentMap<Long, RpcClientCallState> requestMap = new ConcurrentHashMap<Long, RpcClientCallState>();
 
     /** The correlation id. */
     private AtomicLong correlationId = new AtomicLong(1); // session标识
@@ -178,10 +176,9 @@ public class RpcClient extends Bootstrap {
      * @date 2013/03/07 10:34:30
      */
     public void registerPendingRequest(long seqId, RpcClientCallState state) {
-        if (requestMap.containsKey(seqId)) {
+        if (requestMap.putIfAbsent(seqId, state) != null) {
             throw new IllegalArgumentException("State already registered");
         }
-        requestMap.put(seqId, state);
     }
 
     /**
@@ -191,16 +188,12 @@ public class RpcClient extends Bootstrap {
      * @param e the e
      */
     public void invalidBrokenChannel(Channel channel, Throwable e) {
-        Collection<RpcClientCallState> values = new ArrayList<RpcClientCallState>(requestMap.values());
-        for (RpcClientCallState rpcClientCallState : values) {
-
-            boolean currentChannel = rpcClientCallState.isCurrentChannel(channel);
-            if (currentChannel) {
-                rpcClientCallState.handleFailure(e.getMessage());
-                Long id = rpcClientCallState.getDataPackage().getRpcMeta().getCorrelationId();
-                requestMap.remove(id);
+        requestMap.forEach((id, state) -> {
+            // A response, timeout, failed write or another close may already have claimed this request.
+            if (state.isCurrentChannel(channel) && requestMap.remove(id, state)) {
+                state.handleFailure(e.getMessage());
             }
-        }
+        });
     }
 
     /**

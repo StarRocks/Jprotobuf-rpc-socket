@@ -16,6 +16,7 @@
 
 package com.baidu.jprotobuf.pbrpc.transport;
 
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
@@ -130,6 +131,9 @@ public class RpcChannel {
         RpcClientCallState state = new RpcClientCallState(callback, rpcDataPackage, timeout);
 
         Long correlationId = state.getDataPackage().getRpcMeta().getCorrelationId();
+        // A concurrent disconnect must see which channel owns this request.
+        final Channel channel = connection.getFuture().channel();
+        state.setChannel(channel);
         rpcClient.registerPendingRequest(correlationId, state);
         if (!connection.getFuture().isSuccess()) {
             try {
@@ -142,8 +146,11 @@ public class RpcChannel {
                 }
             }
         } else {
-            final Channel channel = connection.getFuture().channel();
-            state.setChannel(channel);
+            // The loop may have stopped since we borrowed the connection.
+            if (channel.eventLoop().isShuttingDown()) {
+                failUnsentRequest(correlationId, channel, new RejectedExecutionException("event loop terminated"));
+                return;
+            }
 
             LOG.debug("Do send request with service name '" + rpcDataPackage.serviceName() + "' method name '"
                     + rpcDataPackage.methodName() + "' bound channel =>" + channel);

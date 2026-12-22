@@ -19,6 +19,8 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 
 import java.net.InetSocketAddress;
+import java.util.NoSuchElementException;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -83,9 +85,7 @@ public class ChannelPoolObjectFactory extends BasePooledObjectFactory<Connection
             address = new InetSocketAddress(host, port);
         }
         ChannelFuture future = this.rpcClient.connect(address);
-
-        // Wait until the connection is made successfully.
-        future.awaitUninterruptibly();
+        awaitConnect(future, address);
         if (!future.isSuccess()) {
             LOGGER.log(Level.SEVERE, "failed to get result from stp", future.cause());
         } else {
@@ -96,6 +96,33 @@ public class ChannelPoolObjectFactory extends BasePooledObjectFactory<Connection
         connection.setFuture(future);
         
         return new DefaultPooledObject<Connection>(connection);
+    }
+
+    // Netty runs its connect timeout on the very loop that can die with a connect pending. Neither the
+    // pool's maxWait nor the RPC timer covers this wait inside makeObject(), so bound it on the borrower.
+    private static void awaitConnect(ChannelFuture future, InetSocketAddress address) {
+        Channel channel = future.channel();
+        int timeoutMillis = channel.config().getConnectTimeoutMillis();
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        // Check for a dead loop at least once a second, even when the connect timeout is disabled (zero).
+        long waitNanos = TimeUnit.SECONDS.toNanos(1);
+        while (!future.isDone()) {
+            if (timeoutMillis > 0) {
+                waitNanos = Math.min(waitNanos, deadline - System.nanoTime());
+            }
+            if (future.awaitUninterruptibly(waitNanos, TimeUnit.NANOSECONDS)) {
+                return;
+            }
+            boolean dead = channel.eventLoop().isTerminated();
+            if (!dead && (timeoutMillis == 0 || deadline - System.nanoTime() > 0)) {
+                continue;
+            }
+            // The pool does not own the channel yet. Close it even if connect just won the race, then let
+            // the pool undo the creation and report the same failure as a rejected borrow.
+            close(channel);
+            throw new NoSuchElementException("Failed to connect to " + address + ": "
+                    + (dead ? "event loop terminated" : "timed out after " + timeoutMillis + " ms"));
+        }
     }
 
     /**
